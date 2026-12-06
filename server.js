@@ -55,6 +55,10 @@ function leaveRoom(me){
 }
 function removeFromSet(set, name){ for(const n of set) if(key(n)===key(name)) set.delete(n); }
 const escHtml = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[c]);
+// True only when the given key matches ADMIN_KEY exactly (constant-time compare). An empty ADMIN_KEY turns the admin page off.
+const adminKeyOk = given => { if(!ADMIN_KEY) return false; const g=Buffer.from(String(given||"")), w=Buffer.from(ADMIN_KEY); return g.length===w.length && crypto.timingSafeEqual(g,w); };
+// Small script for the admin page's Delete buttons. It reads the key from the page URL and asks for confirmation first.
+const adminScript="<script>async function delAcc(b){var u=b.getAttribute('data-user');if(!confirm('Delete '+u+'? This cannot be undone.'))return;var k=new URLSearchParams(location.search).get('key')||'';var r=await fetch('/admin/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key:k,username:u})});var j=await r.json().catch(function(){return {};});if(!r.ok){alert(j.error||'Failed.');return;}location.reload();}</script>";
 async function handler(req,res){
  if(req.method==="OPTIONS"){res.writeHead(204,{"access-control-allow-origin":"*","access-control-allow-headers":"content-type,x-player-token","access-control-allow-methods":"GET,POST,DELETE,OPTIONS"});return res.end();}
  const url=new URL(req.url,"http://localhost"); const path=url.pathname; let data={};
@@ -64,16 +68,28 @@ async function handler(req,res){
  // as salted hashes and session tokens are never shown here.
  if(path==="/admin"&&req.method==="GET"){
   if(!ADMIN_KEY)return send(res,503,{ok:false,error:"Admin page is off. Set ADMIN_KEY on the server first."});
-  const given=Buffer.from(String(url.searchParams.get("key")||"")), want=Buffer.from(ADMIN_KEY);
-  if(given.length!==want.length||!crypto.timingSafeEqual(given,want))return send(res,401,{ok:false,error:"Wrong or missing key."});
+  if(!adminKeyOk(url.searchParams.get("key")))return send(res,401,{ok:false,error:"Wrong or missing key."});
   const phTime=t=>new Date(t+8*3600000).toISOString().replace("T"," ").slice(0,16)+" (PH)";
   const rows=[...accounts.values()].sort((a,b)=>(b.createdAt||0)-(a.createdAt||0))
-   .map(a=>"<tr><td>"+escHtml(a.username)+"</td><td>"+(a.createdAt?phTime(a.createdAt):"(before this update)")+"</td></tr>").join("");
+   .map(a=>"<tr><td>"+escHtml(a.username)+"</td><td>"+(a.createdAt?phTime(a.createdAt):"(before this update)")+"</td><td><button data-user=\""+escHtml(a.username)+"\" onclick=\"delAcc(this)\">Delete</button></td></tr>").join("");
   const page="<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Mini Strike admin</title>"
    +"<style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;padding:16px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #333;padding:8px;text-align:left}</style></head>"
-   +"<body><h2>Registered players: "+accounts.size+"</h2><table><tr><th>Username</th><th>Registered</th></tr>"+rows+"</table></body></html>";
+   +"<body><h2>Registered players: "+accounts.size+"</h2><table><tr><th>Username</th><th>Registered</th><th></th></tr>"+rows+"</table>"+adminScript+"</body></html>";
   res.writeHead(200,{"content-type":"text/html; charset=utf-8","content-length":Buffer.byteLength(page),"cache-control":"no-store"});
   return res.end(page);
+ }
+ // Admin delete: removes the account, its session(s), friendships, friend requests and room seats. Cannot be undone.
+ if(path==="/admin/delete"&&req.method==="POST"){
+  if(!ADMIN_KEY)return send(res,503,{ok:false,error:"Admin page is off. Set ADMIN_KEY on the server first."});
+  if(!adminKeyOk(data.key))return send(res,401,{ok:false,error:"Wrong or missing key."});
+  const k=key(cleanName(data.username)); const acc=accounts.get(k);
+  if(!acc)return send(res,404,{ok:false,error:"Account not found."});
+  for(const s of [...sessions.values()]) if(key(s.username)===k){ leaveRoom(s); sessions.delete(s.token); }
+  for(const [id,r] of rooms){ r.members=r.members.filter(m=>key(m.username)!==k); if(!r.members.length||key(r.host)===k) rooms.delete(id); }
+  accounts.delete(k); friends.delete(k); requests.delete(k);
+  for(const set of friends.values()) removeFromSet(set, acc.username);
+  for(const list of requests.values()) for(let i=list.length-1;i>=0;i--) if(key(list[i].fromName)===k) list.splice(i,1);
+  return send(res,200,{ok:true,message:"Deleted "+acc.username+"."});
  }
  if(path==="/api/register"&&req.method==="POST"){
   const username=cleanName(data.username); if(username.length<3)return fail(res,"Username must be 3–16 characters.");
