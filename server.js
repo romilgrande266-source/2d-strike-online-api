@@ -4,6 +4,7 @@
 const http = require("node:http");
 const crypto = require("node:crypto");
 const PORT = Number(process.env.PORT || 8080);
+const ADMIN_KEY = process.env.ADMIN_KEY || ""; // secret key for the private /admin page; empty = the page is off
 const MAX_PLAYERS = 10;
 const MAX_MAP = 12; // playable maps are 0..12 in the game (MapData.count() - 1); 13 is the practice-only Training Range
 const PASSWORD_MIN = 6;
@@ -53,17 +54,33 @@ function leaveRoom(me){
  if(r.members.length===0||r.host===me.username) rooms.delete(r.id);
 }
 function removeFromSet(set, name){ for(const n of set) if(key(n)===key(name)) set.delete(n); }
+const escHtml = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[c]);
 async function handler(req,res){
  if(req.method==="OPTIONS"){res.writeHead(204,{"access-control-allow-origin":"*","access-control-allow-headers":"content-type,x-player-token","access-control-allow-methods":"GET,POST,DELETE,OPTIONS"});return res.end();}
  const url=new URL(req.url,"http://localhost"); const path=url.pathname; let data={};
  try{if(req.method==="POST")data=await body(req);}catch(e){return fail(res,"Invalid JSON request.");}
  if(path==="/health")return send(res,200,{ok:true,service:"mini-strike-online",accounts:accounts.size,sessions:sessions.size,rooms:rooms.size});
+ // Private admin page: /admin?key=ADMIN_KEY. It lists usernames and sign-up times only. Passwords are stored
+ // as salted hashes and session tokens are never shown here.
+ if(path==="/admin"&&req.method==="GET"){
+  if(!ADMIN_KEY)return send(res,503,{ok:false,error:"Admin page is off. Set ADMIN_KEY on the server first."});
+  const given=Buffer.from(String(url.searchParams.get("key")||"")), want=Buffer.from(ADMIN_KEY);
+  if(given.length!==want.length||!crypto.timingSafeEqual(given,want))return send(res,401,{ok:false,error:"Wrong or missing key."});
+  const phTime=t=>new Date(t+8*3600000).toISOString().replace("T"," ").slice(0,16)+" (PH)";
+  const rows=[...accounts.values()].sort((a,b)=>(b.createdAt||0)-(a.createdAt||0))
+   .map(a=>"<tr><td>"+escHtml(a.username)+"</td><td>"+(a.createdAt?phTime(a.createdAt):"(before this update)")+"</td></tr>").join("");
+  const page="<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Mini Strike admin</title>"
+   +"<style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;padding:16px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #333;padding:8px;text-align:left}</style></head>"
+   +"<body><h2>Registered players: "+accounts.size+"</h2><table><tr><th>Username</th><th>Registered</th></tr>"+rows+"</table></body></html>";
+  res.writeHead(200,{"content-type":"text/html; charset=utf-8","content-length":Buffer.byteLength(page),"cache-control":"no-store"});
+  return res.end(page);
+ }
  if(path==="/api/register"&&req.method==="POST"){
   const username=cleanName(data.username); if(username.length<3)return fail(res,"Username must be 3–16 characters.");
   const password=String(data.password||""); if(password.length<PASSWORD_MIN||password.length>PASSWORD_MAX)return fail(res,"Password must be 6–100 characters.");
   if(accounts.has(key(username)))return fail(res,"That username is already registered. Log in instead.",409);
   const salt=crypto.randomBytes(16).toString("hex");
-  accounts.set(key(username),{username,salt,hash:hashPassword(password,salt)});
+  accounts.set(key(username),{username,salt,hash:hashPassword(password,salt),createdAt:Date.now()});
   friends.set(key(username),new Set()); requests.set(key(username),[]);
   const token=openSession(username);
   return send(res,200,{ok:true,token,player:playerView(username),room:null});
