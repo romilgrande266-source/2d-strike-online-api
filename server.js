@@ -47,7 +47,7 @@ function openSession(username){
  sessions.set(token,{token,username,lastSeen:Date.now()});
  return token;
 }
-// Removes the player from their room. The host leaving closes the room for everyone.
+// Removes the player from their room. If the host leaves, the next player becomes host and the room stays open.
 function leaveRoom(me){
  const r=getRoomFor(me.token); if(!r) return;
  r.members=r.members.filter(x=>x.token!==me.token);
@@ -55,7 +55,9 @@ function leaveRoom(me){
  if(r.state==="starting"){ r.rejoinable=r.rejoinable||new Set(); r.rejoinable.add(me.token); }
  // The player no longer needs invites to the room they just left.
  const mine=requests.get(key(me.username))||[]; requests.set(key(me.username), mine.filter(x=>!(x.invite&&x.roomId===r.id)));
- if(r.members.length===0||r.host===me.username) rooms.delete(r.id);
+ // The host leaving passes the host to the next player. The room closes only when nobody is left in it.
+ if(r.members.length>0&&r.host===me.username){ r.host=r.members[0].username; r.members.forEach(m=>{m.host=m.username===r.host;}); }
+ if(r.members.length===0) rooms.delete(r.id);
 }
 function removeFromSet(set, name){ for(const n of set) if(key(n)===key(name)) set.delete(n); }
 const escHtml = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[c]);
