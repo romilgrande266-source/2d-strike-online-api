@@ -58,7 +58,7 @@ const escHtml = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;"
 // True only when the given key matches ADMIN_KEY exactly (constant-time compare). An empty ADMIN_KEY turns the admin page off.
 const adminKeyOk = given => { if(!ADMIN_KEY) return false; const g=Buffer.from(String(given||"")), w=Buffer.from(ADMIN_KEY); return g.length===w.length && crypto.timingSafeEqual(g,w); };
 // Small script for the admin page's Delete buttons. It reads the key from the page URL and asks for confirmation first.
-const adminScript="<script>async function delAcc(b){var u=b.getAttribute('data-user');if(!confirm('Delete '+u+'? This cannot be undone.'))return;var k=new URLSearchParams(location.search).get('key')||'';var r=await fetch('/admin/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key:k,username:u})});var j=await r.json().catch(function(){return {};});if(!r.ok){alert(j.error||'Failed.');return;}location.reload();}</script>";
+const adminScript="<script>async function delAcc(b){var u=b.getAttribute('data-user');if(!confirm('Delete '+u+'? This cannot be undone.'))return;var k=new URLSearchParams(location.search).get('key')||'';var r=await fetch('/admin/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key:k,username:u})});var j=await r.json().catch(function(){return {};});if(!r.ok){alert(j.error||'Failed.');return;}location.reload();}function restoreBackup(){var f=document.getElementById('restoreFile').files[0];if(!f){alert('Choose the backup .json file first.');return;}var rd=new FileReader();rd.onload=async function(){var data;try{data=JSON.parse(rd.result);}catch(e){alert('That file is not valid JSON.');return;}var k=new URLSearchParams(location.search).get('key')||'';var r=await fetch('/admin/restore',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key:k,data:data})});var j=await r.json().catch(function(){return {};});alert(j.message||j.error||'Done.');if(r.ok)location.reload();};rd.readAsText(f);}document.getElementById('dl').href='/admin/backup?key='+encodeURIComponent(new URLSearchParams(location.search).get('key')||'');</script>";
 async function handler(req,res){
  if(req.method==="OPTIONS"){res.writeHead(204,{"access-control-allow-origin":"*","access-control-allow-headers":"content-type,x-player-token","access-control-allow-methods":"GET,POST,DELETE,OPTIONS"});return res.end();}
  const url=new URL(req.url,"http://localhost"); const path=url.pathname; let data={};
@@ -74,9 +74,46 @@ async function handler(req,res){
    .map(a=>"<tr><td>"+escHtml(a.username)+"</td><td>"+(a.createdAt?phTime(a.createdAt):"(before this update)")+"</td><td><button data-user=\""+escHtml(a.username)+"\" onclick=\"delAcc(this)\">Delete</button></td></tr>").join("");
   const page="<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Mini Strike admin</title>"
    +"<style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;padding:16px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #333;padding:8px;text-align:left}</style></head>"
-   +"<body><h2>Registered players: "+accounts.size+"</h2><table><tr><th>Username</th><th>Registered</th><th></th></tr>"+rows+"</table>"+adminScript+"</body></html>";
+   +"<body><h2>Registered players: "+accounts.size+"</h2><p><a id=\"dl\" href=\"#\">Download backup</a></p><p><input type=\"file\" id=\"restoreFile\" accept=\".json,application/json\"> <button onclick=\"restoreBackup()\">Restore from backup</button></p><table><tr><th>Username</th><th>Registered</th><th></th></tr>"+rows+"</table>"+adminScript+"</body></html>";
   res.writeHead(200,{"content-type":"text/html; charset=utf-8","content-length":Buffer.byteLength(page),"cache-control":"no-store"});
   return res.end(page);
+ }
+ // Backup and restore. The free plan keeps accounts in memory, so a redeploy clears them. The backup file holds the
+ // salted password hashes, friends and friend requests (no plain passwords, sessions or rooms). Keep the file private.
+ if(path==="/admin/backup"&&req.method==="GET"){
+  if(!ADMIN_KEY)return send(res,503,{ok:false,error:"Admin page is off. Set ADMIN_KEY on the server first."});
+  if(!adminKeyOk(url.searchParams.get("key")))return send(res,401,{ok:false,error:"Wrong or missing key."});
+  const text=JSON.stringify({version:1,savedAt:Date.now(),
+   accounts:[...accounts.values()].map(a=>({username:a.username,salt:a.salt,hash:a.hash,createdAt:a.createdAt||0})),
+   friends:Object.fromEntries([...friends.entries()].map(([k,set])=>[k,[...set]])),
+   requests:Object.fromEntries([...requests.entries()].map(([k,list])=>[k,list.filter(x=>!x.invite).map(x=>({fromName:x.fromName,createdAt:x.createdAt||0}))]))});
+  const day=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  res.writeHead(200,{"content-type":"application/json; charset=utf-8","content-disposition":"attachment; filename=\"mini-strike-accounts-"+day+".json\"","content-length":Buffer.byteLength(text),"cache-control":"no-store"});
+  return res.end(text);
+ }
+ if(path==="/admin/restore"&&req.method==="POST"){
+  if(!ADMIN_KEY)return send(res,503,{ok:false,error:"Admin page is off. Set ADMIN_KEY on the server first."});
+  if(!adminKeyOk(data.key))return send(res,401,{ok:false,error:"Wrong or missing key."});
+  const b=data.data||{};
+  if(!Array.isArray(b.accounts))return fail(res,"This is not a Mini Strike backup file.");
+  let added=0,skipped=0;
+  for(const a of b.accounts){
+   if(!a||typeof a!=="object"){skipped++;continue;}
+   const name=cleanName(a.username), k=key(name);
+   if(name.length<3||typeof a.salt!=="string"||typeof a.hash!=="string"||accounts.has(k)){skipped++;continue;}
+   accounts.set(k,{username:name,salt:a.salt,hash:a.hash,createdAt:Number(a.createdAt)||Date.now()});
+   friends.set(k,new Set()); requests.set(k,[]); added++;
+  }
+  for(const [name,list] of Object.entries(b.friends||{})){
+   const k=key(name); if(!accounts.has(k)||!Array.isArray(list))continue;
+   for(const f of list){const fk=key(f); if(accounts.has(fk)&&fk!==k)friends.get(k).add(accounts.get(fk).username);}
+  }
+  for(const [name,list] of Object.entries(b.requests||{})){
+   const k=key(name); if(!accounts.has(k)||!Array.isArray(list))continue;
+   const arr=requests.get(k);
+   for(const r of list){const from=cleanName(r&&r.fromName); if(from&&accounts.has(key(from))&&!arr.some(x=>key(x.fromName)===key(from)))arr.push({fromName:accounts.get(key(from)).username,createdAt:Number(r.createdAt)||Date.now()});}
+  }
+  return send(res,200,{ok:true,message:"Restored "+added+" account(s). Skipped "+skipped+" (already here or invalid)."});
  }
  // Admin delete: removes the account, its session(s), friendships, friend requests and room seats. Cannot be undone.
  if(path==="/admin/delete"&&req.method==="POST"){
