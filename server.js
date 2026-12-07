@@ -196,6 +196,10 @@ async function handler(req,res){
   if(data.team_size!==undefined){const ts=Number(data.team_size);if(!Number.isInteger(ts)||ts<1||ts>5)return fail(res,"Team size must be 1 to 5.");
    if(r.members.filter(x=>x.team==="BLUE").length>ts||r.members.filter(x=>x.team==="RED").length>ts)return fail(res,"Move players off a team first.");s.team_size=ts;}
   if(data.map!==undefined){const mp=Number(data.map);if(!Number.isInteger(mp)||mp<0||mp>MAX_MAP)return fail(res,"Map must be 0 to "+MAX_MAP+".");s.map=mp;}
+  // Same choices as the game lobby (lobby.gd _options): rounds, TDM kill limit and bot difficulty.
+  if(data.rounds!==undefined){const v=Number(data.rounds);if(![5,8,12].includes(v))return fail(res,"Rounds must be 5, 8 or 12.");s.rounds=v;}
+  if(data.kill_limit!==undefined){const v=Number(data.kill_limit);if(![20,30,50].includes(v))return fail(res,"Kill limit must be 20, 30 or 50.");s.kill_limit=v;}
+  if(data.difficulty!==undefined){const v=Number(data.difficulty);if(![0,1,2,3].includes(v))return fail(res,"Difficulty must be 0 to 3.");s.difficulty=v;}
   return send(res,200,{ok:true,room:roomView(r)});
  }
  if(path==="/api/rooms/ticket"&&req.method==="POST"){
