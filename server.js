@@ -16,13 +16,21 @@ const LOBBY_TIMEOUT_MS = 120000;   // a lobby member is dropped after 2 minutes 
 const MATCH_TIMEOUT_MS = 30*60000; // a match runs on the game server (no API calls), so its members are kept longer
 const SESSION_IDLE_MS = 24*3600000; // a login session expires after a day without a request
 const ONLINE_MS = 45000;           // a player counts as online for 45 seconds after a request
+// Quick match: real players wait this long for others, then AI players fill the empty seats. A full match
+// starts on its own after the countdown. The env vars only exist so the tests can run in seconds.
+const MM_FILL_MS = (Number(process.env.MATCHMAKING_FILL_SECONDS) || 20) * 1000;
+const MM_COUNTDOWN_MS = (Number(process.env.MATCHMAKING_COUNTDOWN_SECONDS) || 8) * 1000;
+const MM_STALE_MS = 30000;         // a player who stops polling the quick match search for 30 seconds is taken out of the queue
 const DEFAULT_SETTINGS = {mode:"bomb",bots:true,team_size:2,rounds:8,kill_limit:30,difficulty:2,map:0};
+// AI players are named callsign + random number (e.g. "Raven 47"). They are not accounts and cannot log in.
+const AI_CALLSIGNS = ["Viper","Hawk","Ghost","Raptor","Falcon","Nova","Titan","Echo","Jackal","Cobra","Wolf","Reaper","Blaze","Rogue","Havoc","Storm","Shadow","Phantom","Frost","Ember","Onyx","Cipher","Vortex","Maverick","Saber","Kestrel","Raven","Torch","Striker","Mantis","Drift","Lynx","Sparrow","Gunner","Quill"];
 // Friends, requests and accounts are keyed by the lower-case username, so they survive logging out and back in.
 const accounts = new Map(); // lower(username) -> {username, salt, hash}
 const sessions = new Map(); // session token -> {token, username, lastSeen}
 const friends = new Map();  // lower(username) -> Set(username)
 const requests = new Map(); // lower(username) -> [{fromName, createdAt} or {fromName, roomId, invite:true, createdAt}]
 const rooms = new Map();    // roomId -> room
+const mmQueue = new Map();  // lower(username) -> {token, username, mode, teamSize, joinedAt}: real players waiting for a quick match
 const key = s => String(s).toLowerCase();
 const cleanName = s => String(s || "").trim().replace(/[^a-zA-Z0-9_ -]/g,"").slice(0,16);
 const send = (res, code, obj) => { const b=Buffer.from(JSON.stringify(obj)); res.writeHead(code,{"content-type":"application/json","content-length":b.length,"access-control-allow-origin":"*","access-control-allow-headers":"content-type,x-player-token","access-control-allow-methods":"GET,POST,DELETE,OPTIONS"}); res.end(b); };
@@ -30,7 +38,7 @@ const body = req => new Promise((resolve,reject)=>{let d="";req.on("data",c=>{d+
 function sessionFor(req){ const t=String(req.headers["x-player-token"]||""); const s=sessions.get(t); if(s) s.lastSeen=Date.now(); return s; }
 function isOnline(username){ const k=key(username); for(const s of sessions.values()) if(key(s.username)===k && Date.now()-s.lastSeen<ONLINE_MS) return true; return false; }
 function playerView(username){return {username,online:isOnline(username)};}
-function roomView(r){return {id:r.id,host:r.host,members:r.members.map(m=>({username:m.username,team:m.team,ready:m.ready,host:m.host})),maxPlayers:MAX_PLAYERS,state:r.state,gameServer:r.gameServer,settings:r.settings};}
+function roomView(r){return {id:r.id,host:r.host,members:r.members.map(m=>({username:m.username,team:m.team,ready:m.ready,host:m.host,bot:!!m.bot})),maxPlayers:MAX_PLAYERS,state:r.state,gameServer:r.gameServer,settings:r.settings,matchmade:!!r.matchmade,startsInMs:r.matchmade&&r.state==="lobby"?Math.max(0,r.startAt-Date.now()):0};}
 // Signed ticket for the game server: "<base64 JSON payload>.<hex HMAC-SHA256 of the payload>" (see net.gd _read_ticket).
 function makeTicket(payload){const b=Buffer.from(JSON.stringify(payload)).toString("base64");return b+"."+crypto.createHmac("sha256",GAME_TICKET_SECRET).update(b).digest("hex");}
 function getRoomFor(token){for(const r of rooms.values())if(r.members.some(m=>m.token===token))return r;return null;}
@@ -47,7 +55,7 @@ function openSession(username){
  sessions.set(token,{token,username,lastSeen:Date.now()});
  return token;
 }
-// Removes the player from their room. If the host leaves, the next player becomes host and the room stays open.
+// Removes the player from their room. If the host leaves, the next real player becomes host and the room stays open.
 function leaveRoom(me){
  const r=getRoomFor(me.token); if(!r) return;
  r.members=r.members.filter(x=>x.token!==me.token);
@@ -55,9 +63,87 @@ function leaveRoom(me){
  if(r.state==="starting"){ r.rejoinable=r.rejoinable||new Set(); r.rejoinable.add(me.token); }
  // The player no longer needs invites to the room they just left.
  const mine=requests.get(key(me.username))||[]; requests.set(key(me.username), mine.filter(x=>!(x.invite&&x.roomId===r.id)));
- // The host leaving passes the host to the next player. The room closes only when nobody is left in it.
- if(r.members.length>0&&r.host===me.username){ r.host=r.members[0].username; r.members.forEach(m=>{m.host=m.username===r.host;}); }
- if(r.members.length===0) rooms.delete(r.id);
+ // The room closes only when no real player is left in it (AI players alone do not keep a room open).
+ if(!settleHost(r)){ rooms.delete(r.id); return; }
+ if(r.matchmade) ensureAiSeats(r);
+}
+// Keeps a real player as host. Returns false when no real player is left, so the room should close.
+function settleHost(r){
+ const humans=r.members.filter(m=>!m.bot);
+ if(humans.length===0) return false;
+ if(!humans.some(m=>m.username===r.host)) r.host=humans[0].username;
+ r.members.forEach(m=>{m.host=m.username===r.host;});
+ return true;
+}
+// A random AI name that no registered account and no other player in the room already has.
+function aiName(taken){
+ for(let i=0;i<1000;i++){
+  const nm=AI_CALLSIGNS[crypto.randomInt(AI_CALLSIGNS.length)]+" "+crypto.randomInt(10,100);
+  if(!taken.has(key(nm))&&!accounts.has(key(nm))) return nm;
+ }
+ return "AI "+crypto.randomInt(1000,10000);
+}
+// A quick match keeps every seat filled until it starts: an AI player takes the seat of a real player who leaves.
+function ensureAiSeats(r){
+ if(r.state!=="lobby") return;
+ const taken=new Set(r.members.map(m=>key(m.username)));
+ for(const team of ["BLUE","RED"]){
+  let n=r.members.filter(m=>m.team===team).length;
+  while(n<r.settings.team_size){
+   const nm=aiName(taken); taken.add(key(nm));
+   r.members.push({token:null,username:nm,team,ready:true,host:false,bot:true});
+   n++;
+  }
+ }
+}
+// The AI players of a room, signed into each game ticket so the game server names its bots the same way.
+function aiRoster(r){ return r.members.filter(m=>m.bot).map(m=>({n:m.username,t:m.team})); }
+function newRoomId(){ for(let i=0;i<100;i++){ const id=String(crypto.randomInt(1000,10000)); if(!rooms.has(id)) return id; } return null; }
+// Turns queued real players into a matchmade room. Teams are balanced, AI players fill the other seats, and the
+// room starts on its own after the countdown. The players leave the queue.
+function createMatch(players, mode, teamSize){
+ const id=newRoomId(); if(!id) return false;
+ const counts={BLUE:0,RED:0}; const members=[];
+ players.forEach((e,i)=>{
+  let team=counts.BLUE<=counts.RED?"BLUE":"RED";
+  if(counts[team]>=teamSize) team=team==="BLUE"?"RED":"BLUE";
+  counts[team]++;
+  members.push({token:e.token,username:e.username,team,ready:true,host:i===0,bot:false});
+  mmQueue.delete(key(e.username));
+ });
+ const settings={...DEFAULT_SETTINGS,mode,team_size:teamSize,map:crypto.randomInt(MAX_MAP+1)};
+ const r={id,host:players[0].username,state:"lobby",gameServer:GAME_SERVER_ADDRESS,settings,members,matchmade:true,startAt:Date.now()+MM_COUNTDOWN_MS};
+ rooms.set(id,r);
+ ensureAiSeats(r);
+ return true;
+}
+// Runs every second. Forms matches from the queue, and starts matchmade rooms whose countdown has ended.
+// Players in the same mode and team size are grouped. A match forms as soon as there are enough real players;
+// otherwise, once the oldest player has waited MM_FILL_MS, the waiting players start with AI players in the empty seats.
+function matchmakingTick(){
+ const now=Date.now();
+ for(const [k,e] of mmQueue){ const s=sessions.get(e.token); if(!s||now-s.lastSeen>MM_STALE_MS) mmQueue.delete(k); }
+ const groups=new Map();
+ for(const e of mmQueue.values()){ const g=e.mode+"|"+e.teamSize; if(!groups.has(g)) groups.set(g,[]); groups.get(g).push(e); }
+ for(const list of groups.values()){
+  list.sort((a,b)=>a.joinedAt-b.joinedAt);
+  while(list.length&&(list.length>=2*list[0].teamSize||now-list[0].joinedAt>=MM_FILL_MS)){
+   const picked=list.slice(0,2*list[0].teamSize);
+   if(!createMatch(picked,list[0].mode,list[0].teamSize)) break;
+   list.splice(0,picked.length);
+  }
+ }
+ for(const r of rooms.values()) if(r.matchmade&&r.state==="lobby"&&now>=r.startAt) r.state="starting";
+}
+// What the quick match looks like to a player: still searching (with the queue numbers), or already in a room.
+function mmStatus(me){
+ const r=getRoomFor(me.token);
+ if(r) return {searching:false,room:roomView(r)};
+ const e=mmQueue.get(key(me.username));
+ if(!e) return {searching:false,room:null};
+ const now=Date.now();
+ const group=[...mmQueue.values()].filter(x=>x.mode===e.mode&&x.teamSize===e.teamSize).sort((a,b)=>a.joinedAt-b.joinedAt);
+ return {searching:true,mode:e.mode,team_size:e.teamSize,waited_ms:now-e.joinedAt,waiting:group.length,ai_fill_in_ms:Math.max(0,group[0].joinedAt+MM_FILL_MS-now),room:null};
 }
 function removeFromSet(set, name){ for(const n of set) if(key(n)===key(name)) set.delete(n); }
 const escHtml = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[c]);
@@ -69,7 +155,7 @@ async function handler(req,res){
  if(req.method==="OPTIONS"){res.writeHead(204,{"access-control-allow-origin":"*","access-control-allow-headers":"content-type,x-player-token","access-control-allow-methods":"GET,POST,DELETE,OPTIONS"});return res.end();}
  const url=new URL(req.url,"http://localhost"); const path=url.pathname; let data={};
  try{if(req.method==="POST")data=await body(req);}catch(e){return fail(res,"Invalid JSON request.");}
- if(path==="/health")return send(res,200,{ok:true,service:"mini-strike-online",accounts:accounts.size,sessions:sessions.size,rooms:rooms.size});
+ if(path==="/health")return send(res,200,{ok:true,service:"mini-strike-online",accounts:accounts.size,sessions:sessions.size,rooms:rooms.size,searching:mmQueue.size});
  // Private admin page: /admin?key=ADMIN_KEY. It lists usernames and sign-up times only. Passwords are stored
  // as salted hashes and session tokens are never shown here.
  if(path==="/admin"&&req.method==="GET"){
@@ -128,7 +214,8 @@ async function handler(req,res){
   const k=key(cleanName(data.username)); const acc=accounts.get(k);
   if(!acc)return send(res,404,{ok:false,error:"Account not found."});
   for(const s of [...sessions.values()]) if(key(s.username)===k){ leaveRoom(s); sessions.delete(s.token); }
-  for(const [id,r] of rooms){ r.members=r.members.filter(m=>key(m.username)!==k); if(!r.members.length||key(r.host)===k) rooms.delete(id); }
+  mmQueue.delete(k);
+  for(const [id,r] of rooms){ const hostGone=key(r.host)===k; r.members=r.members.filter(m=>key(m.username)!==k); if(hostGone||!settleHost(r)) rooms.delete(id); else if(r.matchmade) ensureAiSeats(r); }
   accounts.delete(k); friends.delete(k); requests.delete(k);
   for(const set of friends.values()) removeFromSet(set, acc.username);
   for(const list of requests.values()) for(let i=list.length-1;i>=0;i--) if(key(list[i].fromName)===k) list.splice(i,1);
@@ -152,9 +239,9 @@ async function handler(req,res){
  }
  // Logout always succeeds, even when the session is already gone (the server restarted or it expired),
  // so the player can always log out on this device.
- if(path==="/api/logout"&&req.method==="POST"){ const who=sessionFor(req); if(who){ leaveRoom(who); sessions.delete(who.token); } return send(res,200,{ok:true,message:"Logged out."}); }
+ if(path==="/api/logout"&&req.method==="POST"){ const who=sessionFor(req); if(who){ leaveRoom(who); mmQueue.delete(key(who.username)); sessions.delete(who.token); } return send(res,200,{ok:true,message:"Logged out."}); }
  const me=sessionFor(req); if(!me)return fail(res,"Log in first.",401);
- if(path==="/api/me"&&req.method==="GET")return send(res,200,{ok:true,player:playerView(me.username),room:currentRoom(me.token)});
+ if(path==="/api/me"&&req.method==="GET")return send(res,200,{ok:true,player:playerView(me.username),room:currentRoom(me.token),matchmaking:mmQueue.has(key(me.username))?mmStatus(me):null});
  if(path==="/api/players"&&req.method==="GET"){
   const q=String(url.searchParams.get("username")||"").toLowerCase();
   const list=[...accounts.values()].filter(a=>key(a.username)!==key(me.username)&&(!q||key(a.username).includes(q))).slice(0,30).map(a=>playerView(a.username));
@@ -195,10 +282,24 @@ async function handler(req,res){
   const acc=accounts.get(key(name)); if(acc)removeFromSet(friends.get(key(acc.username)),me.username);
   return send(res,200,{ok:true});
  }
+ // Quick match: join the queue for a mode and team size. Real players wait for each other; AI players fill the rest.
+ if(path==="/api/matchmaking/join"&&req.method==="POST"){
+  if(getRoomFor(me.token))return fail(res,"Leave your current room first.");
+  const mode=String(data.mode||"bomb"); if(!["bomb","tdm"].includes(mode))return fail(res,"Mode must be bomb or tdm.");
+  const ts=data.team_size===undefined?2:Number(data.team_size); if(!Number.isInteger(ts)||ts<1||ts>5)return fail(res,"Team size must be 1 to 5.");
+  const cur=mmQueue.get(key(me.username));
+  // Pressing FIND MATCH again keeps the place in the queue. Only a new mode or team size starts the wait over.
+  if(cur&&cur.mode===mode&&cur.teamSize===ts) cur.token=me.token;
+  else mmQueue.set(key(me.username),{token:me.token,username:me.username,mode,teamSize:ts,joinedAt:Date.now()});
+  matchmakingTick();
+  return send(res,200,{ok:true,...mmStatus(me)});
+ }
+ if(path==="/api/matchmaking/status"&&req.method==="GET") return send(res,200,{ok:true,...mmStatus(me)});
+ if(path==="/api/matchmaking/cancel"&&req.method==="POST"){ mmQueue.delete(key(me.username)); return send(res,200,{ok:true,...mmStatus(me)}); }
  if(path==="/api/rooms"&&req.method==="POST"){
   if(getRoomFor(me.token))return fail(res,"Leave your current room first.");
-  let id;for(let i=0;i<100;i++){id=String(crypto.randomInt(1000,10000));if(!rooms.has(id))break;}
-  if(rooms.has(id))return fail(res,"Could not allocate a room. Try again.",503);
+  if(mmQueue.has(key(me.username)))return fail(res,"Stop searching for a quick match first.");
+  const id=newRoomId(); if(!id)return fail(res,"Could not allocate a room. Try again.",503);
   const r={id,host:me.username,state:"lobby",gameServer:GAME_SERVER_ADDRESS,settings:{...DEFAULT_SETTINGS},members:[{token:me.token,username:me.username,team:"BLUE",ready:false,host:true}]};rooms.set(id,r);
   return send(res,201,{ok:true,room:roomView(r)});
  }
@@ -209,6 +310,8 @@ async function handler(req,res){
   if(r.state!=="lobby"&&!rejoin)return fail(res,"Match already started.");
   if(r.members.length>=MAX_PLAYERS)return fail(res,"Room is full (10 players).");
   if(getRoomFor(me.token))return fail(res,"Leave your current room first.");
+  if(mmQueue.has(key(me.username)))return fail(res,"Stop searching for a quick match first.");
+  if(r.matchmade&&!rejoin)return fail(res,"This quick match already has its players. Find another match.");
   if(rejoin)r.rejoinable.delete(me.token);
   r.members.push({token:me.token,username:me.username,team:r.members.filter(x=>x.team==="BLUE").length<=r.members.filter(x=>x.team==="RED").length?"BLUE":"RED",ready:false,host:false});
   return send(res,200,{ok:true,room:roomView(r)});
@@ -216,7 +319,7 @@ async function handler(req,res){
  const rm=path.match(/^\/api\/rooms\/(\d{4})$/);
  if(rm&&req.method==="GET"){const r=rooms.get(rm[1]);if(!r||!r.members.some(m=>m.token===me.token))return fail(res,"Room not found.",404);return send(res,200,{ok:true,room:roomView(r)});}
  if(path==="/api/rooms/team"&&req.method==="POST"){
-  const r=getRoomFor(me.token);if(!r)return fail(res,"You are not in a room.");const m=r.members.find(x=>x.token===me.token);const team=String(data.team||"");
+  const r=getRoomFor(me.token);if(!r)return fail(res,"You are not in a room.");if(r.matchmade)return fail(res,"Quick match teams cannot be changed.");const m=r.members.find(x=>x.token===me.token);const team=String(data.team||"");
   if(!["BLUE","RED"].includes(team))return fail(res,"Invalid team.");
   if(r.members.filter(x=>x.team===team&&x.token!==me.token).length>=5)return fail(res,"That team is full.");
   m.team=team;m.ready=false;return send(res,200,{ok:true,room:roomView(r)});
@@ -225,11 +328,11 @@ async function handler(req,res){
   const r=getRoomFor(me.token);if(!r)return fail(res,"You are not in a room.");r.members.find(x=>x.token===me.token).ready=!!data.ready;return send(res,200,{ok:true,room:roomView(r)});
  }
  if(path==="/api/rooms/kick"&&req.method==="POST"){
-  const r=getRoomFor(me.token);if(!r||r.host!==me.username)return fail(res,"Only the host can kick players.",403);
+  const r=getRoomFor(me.token);if(!r||r.host!==me.username)return fail(res,"Only the host can kick players.",403);if(r.matchmade)return fail(res,"Quick match players cannot be kicked.");
   r.members=r.members.filter(x=>x.username!==String(data.username||"")||x.host);return send(res,200,{ok:true,room:roomView(r)});
  }
  if(path==="/api/rooms/start"&&req.method==="POST"){
-  const r=getRoomFor(me.token);if(!r||r.host!==me.username)return fail(res,"Only the host can start.",403);
+  const r=getRoomFor(me.token);if(!r||r.host!==me.username)return fail(res,"Only the host can start.",403);if(r.matchmade)return fail(res,"A quick match starts on its own.");
   if(r.members.length<2)return fail(res,"At least two players are required.");
   if(r.members.some(x=>!x.ready))return fail(res,"Everyone must be ready.");
   r.state="starting";return send(res,200,{ok:true,room:roomView(r),message:"Room marked ready to start. A dedicated Godot game server must be configured for gameplay."});
@@ -238,12 +341,14 @@ async function handler(req,res){
  if(path==="/api/rooms/invite"&&req.method==="POST"){
   const acc=accounts.get(key(cleanName(data.username)));const r=getRoomFor(me.token);
   if(!acc||!r)return fail(res,"Friend or room not found.");
+  if(r.matchmade)return fail(res,"Quick match rooms cannot take invites.");
   if(!(friends.get(key(me.username))||new Set()).has(acc.username))return fail(res,"You can invite friends only.");
   requests.get(key(acc.username)).push({fromName:me.username,roomId:r.id,invite:true,createdAt:Date.now()});
   return send(res,200,{ok:true,message:"Room invitation sent."});
  }
  if(path==="/api/rooms/settings"&&req.method==="POST"){
   const r=getRoomFor(me.token);if(!r||r.host!==me.username)return fail(res,"Only the host can change settings.",403);
+  if(r.matchmade)return fail(res,"Quick match settings are set by matchmaking.");
   if(r.state!=="lobby")return fail(res,"Settings are locked once the match starts.");
   const s=r.settings;
   if(data.mode!==undefined){if(!["bomb","tdm"].includes(data.mode))return fail(res,"Mode must be bomb or tdm.");s.mode=data.mode;}
@@ -262,7 +367,7 @@ async function handler(req,res){
   if(r.state!=="starting")return fail(res,"The match has not started yet.");
   if(!GAME_TICKET_SECRET||!GAME_SERVER_ADDRESS)return fail(res,"The game server is not configured yet.",503);
   const m=r.members.find(x=>x.token===me.token);
-  const ticket=makeTicket({r:r.id,u:me.username,t:m.team,e:Math.floor(Date.now()/1000)+300,s:r.settings});
+  const ticket=makeTicket({r:r.id,u:me.username,t:m.team,e:Math.floor(Date.now()/1000)+300,s:r.settings,a:aiRoster(r)});
   return send(res,200,{ok:true,address:GAME_SERVER_ADDRESS,port:GAME_SERVER_PORT,ticket});
  }
  return fail(res,"Unknown endpoint.",404);
@@ -270,6 +375,8 @@ async function handler(req,res){
 setInterval(()=>{
  const now=Date.now();
  for(const [t,s] of sessions) if(now-s.lastSeen>SESSION_IDLE_MS) sessions.delete(t);
- for(const [id,r] of rooms){const limit=r.state==="starting"?MATCH_TIMEOUT_MS:LOBBY_TIMEOUT_MS;r.members=r.members.filter(m=>sessions.has(m.token)&&now-sessions.get(m.token).lastSeen<limit);if(!r.members.length)rooms.delete(id);else if(!r.members.some(m=>m.username===r.host)){r.host=r.members[0].username;r.members[0].host=true;}}
+ // AI players have no session, so they are never dropped for inactivity. Only real players are timed out.
+ for(const [id,r] of rooms){const limit=r.state==="starting"?MATCH_TIMEOUT_MS:LOBBY_TIMEOUT_MS;r.members=r.members.filter(m=>m.bot||(sessions.has(m.token)&&now-sessions.get(m.token).lastSeen<limit));if(!settleHost(r))rooms.delete(id);else if(r.matchmade)ensureAiSeats(r);}
 },30000).unref();
+setInterval(matchmakingTick,1000).unref();
 http.createServer(handler).listen(PORT,"0.0.0.0",()=>console.log(`Mini Strike API listening on ${PORT}`));
